@@ -1,0 +1,17 @@
+[package]
+name = "spca533-cam"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace-Capture fuer SPCA533 (04fc:5330): JPEG-Frames als MJPEG-Strom auf localhost"
+license = "GPL-2.0-only"
+
+# Protokoll und Registerfolge stammen aus dem Linux-Treiber
+# drivers/media/usb/gspca/sunplus.c (GPL-2.0), daher GPL-2.0.
+
+[dependencies]
+rusb = { version = "0.9", features = ["vendored"] }
+libusb1-sys = "0.7"
+ctrlc = "3"
+
+[profile.release]
+opt-level = 2
