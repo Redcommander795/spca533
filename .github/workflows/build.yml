@@ -1,0 +1,12 @@
+name: build
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spca533-cam
+          path: target/release/spca533-cam.exe
