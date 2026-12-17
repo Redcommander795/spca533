@@ -383,6 +383,33 @@ fn arg_val(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+// Startet ein externes Programm (z. B. den Tray-Teil der virtuellen Kamera),
+// falls es noch nicht laeuft. Das Programm bleibt nach Ende von spca533-cam bestehen.
+fn launch_helper(path: &str) {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        eprintln!("--launch: ungueltiger Pfad: {}", path);
+        return;
+    }
+    // Laeuft es schon? (tasklist ist bei Windows immer dabei)
+    let already = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {}", name), "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&name.to_lowercase()))
+        .unwrap_or(false);
+    if already {
+        println!("{} laeuft bereits.", name);
+        return;
+    }
+    match std::process::Command::new(path).spawn() {
+        Ok(_) => println!("{} gestartet.", name),
+        Err(e) => eprintln!("--launch: '{}' konnte nicht gestartet werden: {}", path, e),
+    }
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("{}", msg);
     process::exit(1);
@@ -393,8 +420,30 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "spca533-cam [--size 464|320] [--port 8080] [--alt 6]\n\
-             \x20           [--brightness -128..127] [--contrast 0..255] [--saturation 0..255]"
+             \x20           [--brightness -128..127] [--contrast 0..255] [--saturation 0..255]\n\
+             \x20           [--no-vcam] [--install] [--uninstall]\n\
+             \x20           [--launch \"C:\\Pfad\\zum\\Kamera-Programm.exe\"]"
         );
+        return;
+    }
+    if args.iter().any(|a| a == "--install") {
+        match vcam::install() {
+            Ok(()) => println!("Virtuelle Kamera installiert. Ab jetzt reicht es, spca533-cam.exe normal zu starten."),
+            Err(e) => {
+                eprintln!("Installation fehlgeschlagen: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        match vcam::uninstall() {
+            Ok(()) => println!("Virtuelle Kamera deregistriert (die DLL-Datei bleibt in %ProgramData%\\spca533-cam)."),
+            Err(e) => {
+                eprintln!("Deinstallation fehlgeschlagen: {}", e);
+                process::exit(1);
+            }
+        }
         return;
     }
     let (w, h, size_code) = match arg_val(&args, "--size").as_deref() {
@@ -435,6 +484,25 @@ fn main() {
     {
         let hub = hub.clone();
         thread::spawn(move || serve(hub, port));
+    }
+    if let Some(p) = arg_val(&args, "--launch") {
+        launch_helper(&p);
+    }
+
+    let mut vcam_handle: Option<vcam::Handle> = None;
+    if !args.iter().any(|a| a == "--no-vcam") {
+        if size_code != 1 {
+            println!("Virtuelle Kamera gibt es nur im Modus 464x480; uebersprungen.");
+        } else {
+            match vcam::start() {
+                Ok(hd) => {
+                    vcam_handle = Some(hd);
+                    vcam::spawn_feeder(hub.clone());
+                    println!("Virtuelle Kamera 'SPCA533 Kamera' angemeldet (in Apps als Webcam waehlbar).");
+                }
+                Err(e) => eprintln!("Virtuelle Kamera nicht verfuegbar: {}", e),
+            }
+        }
     }
 
     let shared = Box::into_raw(Box::new(Shared {
@@ -529,7 +597,233 @@ fn main() {
         }
         // sonst: absichtlich nicht freigeben, libusb koennte noch schreiben
     }
+    if let Some(hd) = &vcam_handle {
+        hd.stop();
+    }
     let _ = cam.stop();
     let _ = handle.set_alternate_setting(0, 0);
     let _ = handle.release_interface(0);
+}
+
+
+// ------------------------------------------------- Virtuelle Windows-Kamera --
+//
+// Die Kamera-DLL (vcam/spca533vcam.dll) steckt in dieser .exe. Mit --install
+// (einmalig als Administrator) wird sie nach %ProgramData%\spca533-cam kopiert
+// und registriert. Bei jedem normalen Start meldet das Programm die Kamera fuer
+// die Laufzeit an und schickt die Bilder als NV12 ueber eine Named Pipe an die DLL.
+
+mod vcam {
+    use super::{Hub, STOP};
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use std::{fs, thread};
+
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    static DLL_BYTES: &[u8] = include_bytes!("../vcam/spca533vcam.dll");
+    const PIPE: &str = r"\\.\pipe\spca533vcam";
+    const W: usize = 464;
+    const H: usize = 480;
+    const MAGIC: u32 = 0x5643_5053; // "SPCV"
+
+    type Fn0 = extern "system" fn() -> i32;
+
+    fn base_dir() -> PathBuf {
+        let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(pd).join("spca533-cam")
+    }
+
+    fn dll_path() -> PathBuf {
+        base_dir().join("spca533vcam.dll")
+    }
+
+    unsafe fn load() -> Result<*mut c_void, String> {
+        let p = dll_path();
+        if !p.exists() {
+            return Err("Kamera-DLL nicht installiert. Einmal 'spca533-cam.exe --install' als Administrator ausfuehren.".into());
+        }
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let h = LoadLibraryW(w.as_ptr());
+        if h.is_null() {
+            Err(format!("LoadLibrary fehlgeschlagen: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(h)
+        }
+    }
+
+    unsafe fn sym(h: *mut c_void, name: &'static [u8]) -> Result<Fn0, String> {
+        let p = GetProcAddress(h, name.as_ptr());
+        if p.is_null() {
+            Err(format!("Funktion {} fehlt in der DLL", String::from_utf8_lossy(&name[..name.len() - 1])))
+        } else {
+            Ok(std::mem::transmute::<*mut c_void, Fn0>(p))
+        }
+    }
+
+    pub fn install() -> Result<(), String> {
+        let dir = base_dir();
+        fs::create_dir_all(dir.join("log"))
+            .map_err(|e| format!("Ordner anlegen: {} (als Administrator starten?)", e))?;
+        fs::write(dll_path(), DLL_BYTES).map_err(|e| {
+            format!("DLL schreiben: {} (als Administrator starten und Apps mit der Kamera schliessen)", e)
+        })?;
+        // Nur der Log-Ordner darf fuer alle beschreibbar sein, nicht der DLL-Ordner.
+        let _ = std::process::Command::new("icacls")
+            .arg(dir.join("log"))
+            .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+            .output();
+        unsafe {
+            let h = load()?;
+            let reg = sym(h, b"DllRegisterServer\0")?;
+            let hr = reg();
+            if hr != 0 {
+                return Err(format!("DllRegisterServer fehlgeschlagen: 0x{:08X}", hr as u32));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn uninstall() -> Result<(), String> {
+        unsafe {
+            if let Ok(h) = load() {
+                let unreg = sym(h, b"DllUnregisterServer\0")?;
+                let hr = unreg();
+                if hr != 0 {
+                    return Err(format!("DllUnregisterServer fehlgeschlagen: 0x{:08X}", hr as u32));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub struct Handle {
+        stop: Fn0,
+    }
+
+    impl Handle {
+        pub fn stop(&self) {
+            (self.stop)();
+        }
+    }
+
+    pub fn start() -> Result<Handle, String> {
+        unsafe {
+            let h = load()?;
+            // Hinweis, falls die installierte DLL nicht zu dieser .exe passt
+            if let Ok(m) = fs::metadata(dll_path()) {
+                if m.len() as usize != DLL_BYTES.len() {
+                    eprintln!("Hinweis: installierte Kamera-DLL ist aelter/anders. 'spca533-cam.exe --install' als Administrator erneuert sie.");
+                }
+            }
+            let st = sym(h, b"SpcaVCamStart\0")?;
+            let sp = sym(h, b"SpcaVCamStop\0")?;
+            let hr = st();
+            if hr != 0 {
+                let hr = hr as u32;
+                if hr == 0x8007_0490 {
+                    return Err("Kamera ist nicht registriert. Einmal 'spca533-cam.exe --install' als Administrator ausfuehren.".into());
+                }
+                return Err(format!("SpcaVCamStart fehlgeschlagen: 0x{:08X}", hr));
+            }
+            Ok(Handle { stop: sp })
+        }
+    }
+
+    pub fn spawn_feeder(hub: Arc<Hub>) {
+        thread::spawn(move || feeder(hub));
+    }
+
+    fn feeder(hub: Arc<Hub>) {
+        let mut nv12: Vec<u8> = Vec::new();
+        loop {
+            if STOP.load(Ordering::SeqCst) {
+                return;
+            }
+            // Die Pipe existiert nur, solange Windows die Kamera-Quelle geladen hat.
+            let mut f = match fs::OpenOptions::new().write(true).open(PIPE) {
+                Ok(f) => f,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
+            let mut last = 0u64;
+            loop {
+                if STOP.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (seq, jpg) = match hub.wait_next(last) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                last = seq;
+                if jpeg_to_nv12(&jpg, &mut nv12).is_err() {
+                    continue;
+                }
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+                hdr[4..8].copy_from_slice(&(W as u32).to_le_bytes());
+                hdr[8..12].copy_from_slice(&(H as u32).to_le_bytes());
+                hdr[12..16].copy_from_slice(&(nv12.len() as u32).to_le_bytes());
+                if f.write_all(&hdr).is_err() || f.write_all(&nv12).is_err() {
+                    break; // Gegenstelle weg: neu verbinden
+                }
+            }
+        }
+    }
+
+    fn clamp(v: i32) -> u8 {
+        v.max(0).min(255) as u8
+    }
+
+    fn jpeg_to_nv12(jpg: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        let mut dec = jpeg_decoder::Decoder::new(jpg);
+        let rgb = dec.decode().map_err(|e| e.to_string())?;
+        let info = dec.info().ok_or_else(|| "keine JPEG-Info".to_string())?;
+        if info.width as usize != W
+            || info.height as usize != H
+            || info.pixel_format != jpeg_decoder::PixelFormat::RGB24
+        {
+            return Err("unerwartetes Bildformat".into());
+        }
+        out.clear();
+        out.resize(W * H * 3 / 2, 0);
+        let (yp, uv) = out.split_at_mut(W * H);
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) * 3;
+                let (r, g, b) = (rgb[i] as i32, rgb[i + 1] as i32, rgb[i + 2] as i32);
+                yp[y * W + x] = clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            }
+        }
+        for y in (0..H).step_by(2) {
+            for x in (0..W).step_by(2) {
+                let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let i = ((y + dy) * W + (x + dx)) * 3;
+                        r += rgb[i] as i32;
+                        g += rgb[i + 1] as i32;
+                        b += rgb[i + 2] as i32;
+                    }
+                }
+                let (r, g, b) = (r / 4, g / 4, b / 4);
+                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                let o = (y / 2) * W + x;
+                uv[o] = clamp(u);
+                uv[o + 1] = clamp(v);
+            }
+        }
+        Ok(())
+    }
 }
