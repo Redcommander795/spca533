@@ -5,7 +5,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Kamera-DLL bauen
+        shell: cmd
+        run: >
+          cl /nologo /EHsc /O2 /MT /std:c++17 /LD vcam\spca533vcam.cpp
+          /Fe:vcam\spca533vcam.dll
+          /link /DEF:vcam\spca533vcam.def
+          mfplat.lib mf.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib winmm.lib
+      - name: Programm bauen
+        run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
           name: spca533-cam
