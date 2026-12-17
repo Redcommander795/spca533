@@ -97,6 +97,14 @@ static void Log(const char* fmt, ...) {
   fclose(f);
 }
 
+static std::string GuidStr(REFGUID g) {
+  wchar_t w[64] = {0};
+  StringFromGUID2(g, w, 64);
+  char a[64] = {0};
+  WideCharToMultiByte(CP_ACP, 0, w, -1, a, 64, nullptr, nullptr);
+  return a;
+}
+
 // ------------------------------------------------- Bildempfang ueber Pipe --
 
 class Feed {
@@ -502,6 +510,7 @@ class MediaSource final : public IMFMediaSourceEx, public IMFGetService, public 
       *ppv = static_cast<IKsControl*>(this);
     } else {
       *ppv = nullptr;
+      Log("Quelle: QI nicht unterstuetzt: %s", GuidStr(riid).c_str());
       return E_NOINTERFACE;
     }
     AddRef();
@@ -616,6 +625,105 @@ class MediaSource final : public IMFMediaSourceEx, public IMFGetService, public 
   ComPtr<MediaStream> stream_;
 };
 
+// -------------------------------------------------------------- Activator --
+// Windows erzeugt die Quelle ueber IMFActivate (ActivateObject liefert die Quelle).
+
+class Activator final : public IMFActivate {
+ public:
+  Activator() { MFCreateAttributes(&a_, 0); }
+  HRESULT Ok() const { return a_ ? S_OK : E_OUTOFMEMORY; }
+
+  // IUnknown
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAttributes) || riid == __uuidof(IMFActivate)) {
+      *ppv = static_cast<IMFActivate*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    Log("Activator: QI nicht unterstuetzt: %s", GuidStr(riid).c_str());
+    return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref_); }
+  STDMETHODIMP_(ULONG) Release() override {
+    ULONG r = InterlockedDecrement(&ref_);
+    if (r == 0) delete this;
+    return r;
+  }
+
+  // IMFActivate
+  STDMETHODIMP ActivateObject(REFIID riid, void** ppv) override {
+    Log("Activator: ActivateObject fuer %s", GuidStr(riid).c_str());
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    MediaSource* s = new (std::nothrow) MediaSource();
+    if (!s) return E_OUTOFMEMORY;
+    HRESULT hr = s->Init();
+    if (SUCCEEDED(hr)) hr = s->QueryInterface(riid, ppv);
+    if (SUCCEEDED(hr)) s->QueryInterface(IID_PPV_ARGS(&src_));
+    s->Release();
+    Log("Activator: ActivateObject -> 0x%08lX", hr);
+    return hr;
+  }
+  STDMETHODIMP ShutdownObject() override {
+    if (src_) {
+      src_->Shutdown();
+      src_.Reset();
+    }
+    return S_OK;
+  }
+  STDMETHODIMP DetachObject() override {
+    src_.Reset();
+    return S_OK;
+  }
+
+  // IMFAttributes: an einen internen Attributspeicher weiterleiten
+  STDMETHODIMP GetItem(REFGUID k, PROPVARIANT* v) override { return a_->GetItem(k, v); }
+  STDMETHODIMP GetItemType(REFGUID k, MF_ATTRIBUTE_TYPE* t) override { return a_->GetItemType(k, t); }
+  STDMETHODIMP CompareItem(REFGUID k, REFPROPVARIANT v, BOOL* r) override { return a_->CompareItem(k, v, r); }
+  STDMETHODIMP Compare(IMFAttributes* o, MF_ATTRIBUTES_MATCH_TYPE t, BOOL* r) override {
+    return a_->Compare(o, t, r);
+  }
+  STDMETHODIMP GetUINT32(REFGUID k, UINT32* v) override { return a_->GetUINT32(k, v); }
+  STDMETHODIMP GetUINT64(REFGUID k, UINT64* v) override { return a_->GetUINT64(k, v); }
+  STDMETHODIMP GetDouble(REFGUID k, double* v) override { return a_->GetDouble(k, v); }
+  STDMETHODIMP GetGUID(REFGUID k, GUID* v) override { return a_->GetGUID(k, v); }
+  STDMETHODIMP GetStringLength(REFGUID k, UINT32* n) override { return a_->GetStringLength(k, n); }
+  STDMETHODIMP GetString(REFGUID k, LPWSTR b, UINT32 sz, UINT32* n) override {
+    return a_->GetString(k, b, sz, n);
+  }
+  STDMETHODIMP GetAllocatedString(REFGUID k, LPWSTR* p, UINT32* n) override {
+    return a_->GetAllocatedString(k, p, n);
+  }
+  STDMETHODIMP GetBlobSize(REFGUID k, UINT32* n) override { return a_->GetBlobSize(k, n); }
+  STDMETHODIMP GetBlob(REFGUID k, UINT8* b, UINT32 sz, UINT32* n) override { return a_->GetBlob(k, b, sz, n); }
+  STDMETHODIMP GetAllocatedBlob(REFGUID k, UINT8** b, UINT32* n) override {
+    return a_->GetAllocatedBlob(k, b, n);
+  }
+  STDMETHODIMP GetUnknown(REFGUID k, REFIID r, LPVOID* p) override { return a_->GetUnknown(k, r, p); }
+  STDMETHODIMP SetItem(REFGUID k, REFPROPVARIANT v) override { return a_->SetItem(k, v); }
+  STDMETHODIMP DeleteItem(REFGUID k) override { return a_->DeleteItem(k); }
+  STDMETHODIMP DeleteAllItems() override { return a_->DeleteAllItems(); }
+  STDMETHODIMP SetUINT32(REFGUID k, UINT32 v) override { return a_->SetUINT32(k, v); }
+  STDMETHODIMP SetUINT64(REFGUID k, UINT64 v) override { return a_->SetUINT64(k, v); }
+  STDMETHODIMP SetDouble(REFGUID k, double v) override { return a_->SetDouble(k, v); }
+  STDMETHODIMP SetGUID(REFGUID k, REFGUID v) override { return a_->SetGUID(k, v); }
+  STDMETHODIMP SetString(REFGUID k, LPCWSTR v) override { return a_->SetString(k, v); }
+  STDMETHODIMP SetBlob(REFGUID k, const UINT8* b, UINT32 sz) override { return a_->SetBlob(k, b, sz); }
+  STDMETHODIMP SetUnknown(REFGUID k, IUnknown* u) override { return a_->SetUnknown(k, u); }
+  STDMETHODIMP LockStore() override { return a_->LockStore(); }
+  STDMETHODIMP UnlockStore() override { return a_->UnlockStore(); }
+  STDMETHODIMP GetCount(UINT32* n) override { return a_->GetCount(n); }
+  STDMETHODIMP GetItemByIndex(UINT32 i, GUID* k, PROPVARIANT* v) override { return a_->GetItemByIndex(i, k, v); }
+  STDMETHODIMP CopyAllItems(IMFAttributes* d) override { return a_->CopyAllItems(d); }
+
+ private:
+  LONG ref_ = 1;
+  ComPtr<IMFAttributes> a_;
+  ComPtr<IMFMediaSource> src_;
+};
+
 // ------------------------------------------------------------- Class Factory --
 
 class Factory final : public IClassFactory {
@@ -640,6 +748,16 @@ class Factory final : public IClassFactory {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
     if (outer) return CLASS_E_NOAGGREGATION;
+    Log("Factory: CreateInstance angefragt fuer %s", GuidStr(riid).c_str());
+    if (riid == __uuidof(IMFActivate)) {
+      Activator* act = new (std::nothrow) Activator();
+      if (!act) return E_OUTOFMEMORY;
+      HRESULT ah = act->Ok();
+      if (SUCCEEDED(ah)) ah = act->QueryInterface(riid, ppv);
+      act->Release();
+      Log("Factory: Activator -> 0x%08lX", ah);
+      return ah;
+    }
     MediaSource* s = new (std::nothrow) MediaSource();
     if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->Init();
