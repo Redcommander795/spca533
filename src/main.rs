@@ -312,9 +312,114 @@ extern "system" fn iso_cb(t: *mut ffi::libusb_transfer) {
     }
 }
 
+// ------------------------------------------------- Bildeinstellungen (live) --
+
+const CTL_NAMES: [&str; 3] = ["brightness", "contrast", "saturation"];
+const CTL_REGS: [u16; 3] = [0x21a7, 0x21a8, 0x21ae];
+const CTL_DEFAULTS: [i32; 3] = [0, 32, 26];
+const CTL_MIN: [i32; 3] = [-128, 0, 0];
+const CTL_MAX: [i32; 3] = [127, 255, 255];
+
+fn ctl_reg_value(i: usize, v: i32) -> u16 {
+    if i == 0 {
+        (v as i8) as u8 as u16
+    } else {
+        v as u16
+    }
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    env::var("APPDATA")
+        .ok()
+        .map(|a| std::path::PathBuf::from(a).join("spca533-cam").join("settings.txt"))
+}
+
+// Gespeicherte Werte lesen (Datei kann fehlen)
+fn ctl_load() -> [Option<i32>; 3] {
+    let mut out = [None, None, None];
+    if let Some(p) = settings_path() {
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if let (Some(i), Ok(n)) = (CTL_NAMES.iter().position(|x| *x == k.trim()), v.trim().parse::<i32>()) {
+                        out[i] = Some(n.max(CTL_MIN[i]).min(CTL_MAX[i]));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Wird von den HTTP-Threads befuellt; die Hauptschleife schreibt die Register.
+struct Ctl {
+    vals: Mutex<[i32; 3]>,
+    queue: Mutex<Vec<(u16, u16)>>,
+}
+
+impl Ctl {
+    fn new(init: [Option<i32>; 3]) -> Ctl {
+        let mut v = CTL_DEFAULTS;
+        for i in 0..3 {
+            if let Some(x) = init[i] {
+                v[i] = x;
+            }
+        }
+        Ctl { vals: Mutex::new(v), queue: Mutex::new(Vec::new()) }
+    }
+
+    fn set(&self, i: usize, v: i32) {
+        let v = v.max(CTL_MIN[i]).min(CTL_MAX[i]);
+        self.vals.lock().unwrap()[i] = v;
+        self.queue.lock().unwrap().push((CTL_REGS[i], ctl_reg_value(i, v)));
+    }
+
+    fn report(&self) -> String {
+        let v = *self.vals.lock().unwrap();
+        format!("brightness={}\ncontrast={}\nsaturation={}\n", v[0], v[1], v[2])
+    }
+
+    fn save(&self) {
+        if let Some(p) = settings_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, self.report());
+        }
+    }
+}
+
+fn http_text(s: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+const CONTROL_PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>spca533-cam Einstellungen</title>
+<body style="background:#111;color:#eee;font-family:sans-serif;max-width:480px;margin:20px auto">
+<h3>Kameraeinstellungen</h3>
+<div id="c"></div>
+<button onclick="fetch('/set?reset=1').then(load)">Zuruecksetzen</button>
+<p><a style="color:#8cf" href="/">Livebild</a></p>
+<script>
+const items=[["brightness","Helligkeit",-128,127],["contrast","Kontrast",0,255],["saturation","Saettigung",0,255]];
+const c=document.getElementById('c');
+items.forEach(([k,l,mn,mx])=>{
+  c.insertAdjacentHTML('beforeend',`<p>${l}: <b id="v_${k}"></b><br><input id="s_${k}" type="range" min="${mn}" max="${mx}" style="width:100%"></p>`);
+  const s=document.getElementById('s_'+k);
+  s.oninput=()=>document.getElementById('v_'+k).textContent=s.value;
+  s.onchange=()=>fetch('/set?'+k+'='+s.value);
+});
+function load(){fetch('/get').then(r=>r.text()).then(t=>{t.split('\n').forEach(l=>{const [k,v]=l.split('=');const s=document.getElementById('s_'+k);if(s){s.value=v;document.getElementById('v_'+k).textContent=v;}});});}
+load();
+</script>"##;
+
 // ------------------------------------------------------------ HTTP-Server --
 
-fn serve(hub: Arc<Hub>, port: u16) {
+fn serve(hub: Arc<Hub>, port: u16, ctl: Arc<Ctl>) {
     let l = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
@@ -325,20 +430,50 @@ fn serve(hub: Arc<Hub>, port: u16) {
     for s in l.incoming() {
         if let Ok(s) = s {
             let hub = hub.clone();
+            let ctl = ctl.clone();
             thread::spawn(move || {
-                let _ = client(s, hub);
+                let _ = client(s, hub, ctl);
             });
         }
     }
 }
 
-fn client(mut s: TcpStream, hub: Arc<Hub>) -> std::io::Result<()> {
+fn client(mut s: TcpStream, hub: Arc<Hub>, ctl: Arc<Ctl>) -> std::io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = [0u8; 2048];
     let n = s.read(&mut buf)?;
     let req = String::from_utf8_lossy(&buf[..n]).to_string();
-    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let full = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (path, query) = match full.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (full.clone(), String::new()),
+    };
     match path.as_str() {
+        "/set" => {
+            for kv in query.split('&') {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                if k == "reset" {
+                    for i in 0..3 {
+                        ctl.set(i, CTL_DEFAULTS[i]);
+                    }
+                } else if let Some(i) = CTL_NAMES.iter().position(|n| *n == k) {
+                    if let Ok(n) = v.parse::<i32>() {
+                        ctl.set(i, n);
+                    }
+                }
+            }
+            ctl.save();
+            http_text(&mut s, &ctl.report())?;
+        }
+        "/get" => http_text(&mut s, &ctl.report())?,
+        "/control" => {
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                CONTROL_PAGE.len(),
+                CONTROL_PAGE
+            )?;
+        }
         "/video" => {
             s.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\
@@ -365,7 +500,7 @@ Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         },
         _ => {
             let body = "<html><body style='background:#111;color:#eee;font-family:sans-serif'>\
-<h3>spca533-cam</h3><img src='/video'></body></html>";
+<h3>spca533-cam</h3><p><a style='color:#8cf' href='/control'>Einstellungen</a></p><img src='/video'></body></html>";
             write!(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -470,20 +605,25 @@ fn main() {
     cam.start(size_code)
         .unwrap_or_else(|e| die(&format!("Start-Sequenz fehlgeschlagen: {}", e)));
 
-    if let Some(v) = arg_val(&args, "--brightness").and_then(|v| v.parse::<i16>().ok()) {
-        let _ = cam.w_riv(0x00, 0x21a7, (v as i8) as u8 as u16);
+    // Bildeinstellungen: zuerst gespeicherte Werte, Kommandozeile ueberschreibt sie
+    let mut init = ctl_load();
+    for (i, name) in CTL_NAMES.iter().enumerate() {
+        if let Some(v) = arg_val(&args, &format!("--{}", name)).and_then(|v| v.parse::<i32>().ok()) {
+            init[i] = Some(v.max(CTL_MIN[i]).min(CTL_MAX[i]));
+        }
     }
-    if let Some(v) = arg_val(&args, "--contrast").and_then(|v| v.parse::<u8>().ok()) {
-        let _ = cam.w_riv(0x00, 0x21a8, v as u16);
-    }
-    if let Some(v) = arg_val(&args, "--saturation").and_then(|v| v.parse::<u8>().ok()) {
-        let _ = cam.w_riv(0x00, 0x21ae, v as u16);
+    let ctl = Arc::new(Ctl::new(init));
+    for i in 0..3 {
+        if let Some(v) = init[i] {
+            let _ = cam.w_riv(0x00, CTL_REGS[i], ctl_reg_value(i, v));
+        }
     }
 
     let hub = Arc::new(Hub::new());
     {
         let hub = hub.clone();
-        thread::spawn(move || serve(hub, port));
+        let ctl = ctl.clone();
+        thread::spawn(move || serve(hub, port, ctl));
     }
     if let Some(p) = arg_val(&args, "--launch") {
         launch_helper(&p);
@@ -563,6 +703,10 @@ fn main() {
     let mut t0 = Instant::now();
     let mut f0 = 0u64;
     while !STOP.load(Ordering::SeqCst) {
+        let cmds: Vec<(u16, u16)> = std::mem::take(&mut *ctl.queue.lock().unwrap());
+        for (reg, val) in cmds {
+            let _ = cam.w_riv(0x00, reg, val);
+        }
         let _ = ctx.handle_events(Some(Duration::from_millis(200)));
         let (alive, frames, dropped) =
             unsafe { ((*shared).alive, (*shared).asm.frames, (*shared).asm.dropped) };
